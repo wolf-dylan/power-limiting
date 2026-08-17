@@ -34,6 +34,23 @@ make
 
 The workload uses NVIDIA cuBLAS directly, avoiding a large framework dependency or a potentially mismatched bundled CUDA runtime.
 
+## Desktop application
+
+The GTK desktop application provides live temperature, power, utilization, and power-limit readings; conservative low/balanced/max-safe presets; a bounded wattage selector; confirmation before every change; and automatic CSV/JSONL session logging. The interface always runs unprivileged. A small root-owned PolicyKit helper performs the final safety checks and the single `nvidia-smi` write.
+
+Install it once from an interactive SSH session or local terminal:
+
+```bash
+cd /home/dylan/projects/power-limiting
+sudo ./install-desktop-app.sh
+```
+
+Then launch **RTX Power Limiter** from the Linux application menu. For X11 forwarding over SSH, connect with `ssh -X`, verify `echo "$DISPLAY"` is nonempty, and run `/usr/libexec/rtx-power-limiting/power_limit_ui.py` as the normal desktop user. PolicyKit authentication must be available in the graphical session.
+
+The application logs every accepted sensor sample and every control event under `~/.local/state/rtx-power-limiter/<UTC-session>/`. It refuses to run as root. The installed helper is root-owned, accepts only a GPU index, exact UUID, and numeric wattage, and never executes a shell or user-supplied program.
+
+The UI cannot select a value below the driver minimum or above 90% of factory power (540 W on a 600 W card), even if the driver supports more. Before every change, the helper independently re-identifies the GPU and requires three cool, low-power, low-utilization samples, no CUDA compute processes, healthy fans/sensors, no thermal or power-brake event, and an unchanged current limit. It verifies the applied limit and attempts to restore the prior value if verification fails.
+
 For datacenter-style health diagnostics, NVIDIA DCGM is a useful optional addition. Run its diagnostics separately before this harness if your RTX model and installed driver are supported. DCGM is not required and this project does not install or alter system drivers.
 
 ## Mandatory preflight

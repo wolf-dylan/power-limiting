@@ -12,7 +12,7 @@ $(TARGET): $(SOURCE)
 
 check: $(TARGET)
 	python3 -m unittest discover -s tests -v
-	python3 -m compileall -q gpu_power_test.py workloads tests
+	python3 -m compileall -q gpu_power_test.py desktop workloads tests
 
 clean:
 	@echo "No automatic deletion is provided. Remove workloads/gemm_workload manually if needed."
