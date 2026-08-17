@@ -141,6 +141,12 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(info.default_limit_w, 300)
         self.assertEqual(info.current_limit_w, 250)
 
+    def test_query_gpu_rejects_fractional_index(self):
+        output = "0.5, NVIDIA RTX 6000 Ada Generation, GPU-123, 100, 300, 300, 250"
+        with mock.patch.object(harness, "run_command", return_value=output), \
+             self.assertRaisesRegex(harness.SafetyError, "non-integer"):
+            harness.query_gpu(0)
+
     def test_never_raises_above_preexisting_limit(self):
         capped = harness.GPUInfo(0, self.gpu.name, self.gpu.uuid, 200, 600, 600, 300)
         with self.assertRaisesRegex(harness.SafetyError, "pre-existing limit"):
@@ -206,6 +212,147 @@ class SafetyTests(unittest.TestCase):
                 values = vars(base).copy(); values[field] = value
                 harness.validate_args(argparse.Namespace(**values))
 
+    def test_all_floating_settings_reject_nan_and_infinity(self):
+        base = argparse.Namespace(duration=10, sample_interval=0.5, matrix_size=4096,
+                                  max_temperature=75, cooldown_temperature=45,
+                                  cooldown_timeout=600)
+        for field in ("duration", "sample_interval", "max_temperature",
+                      "cooldown_temperature", "cooldown_timeout"):
+            for value in (math.nan, math.inf, -math.inf):
+                with self.subTest(field=field, value=value), \
+                     self.assertRaisesRegex(harness.SafetyError, "finite"):
+                    values = vars(base).copy()
+                    values[field] = value
+                    harness.validate_args(argparse.Namespace(**values))
+
+    def test_cancelled_cooldown_never_reads_sensors(self):
+        stop = threading.Event()
+        stop.set()
+        with mock.patch.object(harness, "sensor_row") as reader, \
+             self.assertRaisesRegex(harness.SafetyError, "cancelled"):
+            harness.wait_until_cool(
+                self.gpu.uuid, 45, 30, mock.Mock(), cancel_event=stop
+            )
+        reader.assert_not_called()
+
+    def test_expired_overall_deadline_prevents_idle_check_and_launch(self):
+        import tempfile
+
+        args = argparse.Namespace(cooldown_temperature=45, cooldown_timeout=600,
+                                  sample_interval=0.5, max_temperature=75, duration=60,
+                                  matrix_size=4096, precision="fp16")
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "wait_until_cool"), \
+             mock.patch.object(harness, "require_idle_exclusive_gpu") as idle, \
+             mock.patch.object(harness.subprocess, "Popen") as popen, \
+             self.assertRaisesRegex(harness.SafetyError, "overall safety timeout"):
+            harness.run_workload_point(
+                self.gpu, 300, "cuda", args, Path(directory) / "point", mock.Mock(),
+                apply_power_limit=False, overall_deadline=0,
+            )
+        idle.assert_not_called()
+        popen.assert_not_called()
+
+    def test_monitor_rejects_foreign_compute_process(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = self.sensor_row(**{
+                "temperature.gpu": "50", "temperature.gpu.tlimit": "43",
+                "power.draw": "250", "utilization.gpu": "100", "memory.used": "4096",
+            })
+            stop = threading.Event()
+            with mock.patch.object(harness, "active_compute_processes", return_value=[
+                {"pid": "99", "process_name": "foreign", "gpu_uuid": self.gpu.uuid}
+            ]):
+                monitor = harness.Monitor(
+                    self.gpu.uuid, root / "telemetry.csv",
+                    harness.EventLog(root / "events.jsonl"), stop, 0.01, 80, 400,
+                    reader=lambda _: row, enforce_exclusive=True,
+                )
+                monitor.set_expected_compute_pid(42)
+                monitor.start()
+                monitor.join(timeout=1)
+            self.assertTrue(stop.is_set())
+            self.assertIn("unexpected compute process", monitor.failure or "")
+
+    def test_process_group_cleanup_escalates_to_sigkill(self):
+        process = mock.Mock(pid=1234)
+        process.poll.return_value = None
+        alive = {"value": True}
+
+        def kill_group(_pid, signum):
+            if signum == harness.signal.SIGKILL:
+                alive["value"] = False
+
+        with mock.patch.object(harness.os, "killpg", side_effect=kill_group) as killpg, \
+             mock.patch.object(harness, "_process_group_exists",
+                               side_effect=lambda _pid: alive["value"]), \
+             mock.patch.object(harness.time, "monotonic", side_effect=[0.0, 4.0, 5.0]), \
+             mock.patch.object(harness.time, "sleep"):
+            harness.terminate_process(process)
+        self.assertEqual(killpg.call_args_list, [
+            mock.call(1234, harness.signal.SIGTERM),
+            mock.call(1234, harness.signal.SIGKILL),
+        ])
+        process.terminate.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_process_group_signal_error_is_treated_as_unverified_teardown(self):
+        process = mock.Mock(pid=1234)
+        with mock.patch.object(
+            harness.os, "killpg", side_effect=PermissionError("denied")
+        ), self.assertRaisesRegex(harness.WorkloadTerminationError, "could not verify"):
+            harness.terminate_process(process)
+
+    def test_real_process_group_cleanup_kills_term_resistant_descendant(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        child_code = (
+            "import signal,time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            pid_path = Path(directory) / "child.pid"
+            leader_code = (
+                "import pathlib,signal,subprocess,sys,time; "
+                f"p=subprocess.Popen([sys.executable,'-c',{child_code!r}]); "
+                f"pathlib.Path({str(pid_path)!r}).write_text(str(p.pid)); "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+            )
+            process = subprocess.Popen(
+                [sys.executable, "-c", leader_code], start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 2
+                while not pid_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(pid_path.exists(), "descendant did not start")
+                child_pid = int(pid_path.read_text())
+                with mock.patch.object(harness, "PROCESS_TERM_GRACE_SECONDS", 0.1), \
+                     mock.patch.object(harness, "PROCESS_KILL_GRACE_SECONDS", 1.0):
+                    harness.terminate_process(process)
+                self.assertIsNotNone(process.poll())
+                try:
+                    stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="ascii")
+                except FileNotFoundError:
+                    stat = ""
+                if stat:
+                    state = stat[stat.rfind(")") + 2:].split()[0]
+                    self.assertEqual(state, "Z")
+            finally:
+                try:
+                    os.killpg(process.pid, harness.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=2)
+
     def test_output_capacity_fails_closed(self):
         usage = type("Usage", (), {"free": 1024})()
         with mock.patch.object(harness.shutil, "disk_usage", return_value=usage), \
@@ -251,6 +398,65 @@ class SafetyTests(unittest.TestCase):
                 harness.run_point(self.gpu, 400, "cuda", args, Path(directory) / "point", events)
             popen.assert_not_called()
 
+    def test_monitor_failure_during_final_process_check_prevents_launch(self):
+        import tempfile
+
+        class RacingMonitor:
+            def __init__(self, *_args, **_kwargs):
+                self.ready = threading.Event()
+                self.failure = None
+                self.ident = None
+                self.stop = _args[3]
+            def start(self):
+                self.ready.set()
+            def is_alive(self):
+                return False
+            def set_expected_compute_pid(self, _pid):
+                pass
+
+        monitor = RacingMonitor(None, None, None, threading.Event())
+
+        def lose_monitor(_uuid):
+            monitor.failure = "watchdog failed during process check"
+            monitor.stop.set()
+            return []
+
+        args = argparse.Namespace(cooldown_temperature=45, cooldown_timeout=30,
+                                  sample_interval=0.5, max_temperature=75, duration=10,
+                                  matrix_size=256, precision="fp16")
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "wait_until_cool"), \
+             mock.patch.object(harness, "require_idle_exclusive_gpu"), \
+             mock.patch.object(harness, "verify_applied_limit"), \
+             mock.patch.object(harness, "Monitor", return_value=monitor), \
+             mock.patch.object(harness, "active_compute_processes", side_effect=lose_monitor), \
+             mock.patch.object(harness.subprocess, "Popen") as popen, \
+             self.assertRaisesRegex(harness.SafetyError, "watchdog failed"):
+            harness.run_workload_point(
+                self.gpu, 400, "cuda", args, Path(directory) / "point", mock.Mock(),
+                apply_power_limit=False,
+            )
+        popen.assert_not_called()
+
+    def test_existing_limit_workload_never_writes_power_limit(self):
+        import tempfile
+
+        args = argparse.Namespace(cooldown_temperature=45, cooldown_timeout=600,
+                                  sample_interval=0.5, max_temperature=75, duration=60,
+                                  matrix_size=4096, precision="fp16")
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "wait_until_cool"), \
+             mock.patch.object(harness, "require_idle_exclusive_gpu"), \
+             mock.patch.object(harness, "set_power_limit") as setter, \
+             mock.patch.object(
+                 harness, "verify_applied_limit", side_effect=harness.SafetyError("changed")
+             ), self.assertRaisesRegex(harness.SafetyError, "changed"):
+            harness.run_workload_point(
+                self.gpu, 300, "cuda", args, Path(directory) / "point", mock.Mock(),
+                apply_power_limit=False,
+            )
+        setter.assert_not_called()
+
     def test_main_restores_original_limit_after_point_failure(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory, \
@@ -264,6 +470,27 @@ class SafetyTests(unittest.TestCase):
                                    "--duration", "10", "--output-dir", directory])
         self.assertEqual(result, 2)
         setter.assert_called_once_with(self.gpu.uuid, self.gpu.current_limit_w)
+
+    def test_cleanup_log_failure_does_not_trigger_an_extra_driver_write(self):
+        import tempfile
+
+        def flaky_log(_self, event, **_details):
+            if event != "run_started":
+                raise OSError("log filesystem failed")
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "query_gpu", return_value=self.gpu), \
+             mock.patch.object(harness.os, "geteuid", return_value=0), \
+             mock.patch.object(harness, "run_point", side_effect=harness.SafetyError("stop")), \
+             mock.patch.object(harness, "verify_applied_limit", return_value=self.gpu), \
+             mock.patch.object(harness, "set_power_limit") as setter, \
+             mock.patch.object(harness.EventLog, "write", new=flaky_log):
+            result = harness.main([
+                "run", "--gpu", "0", "--power-limits", "300", "--duration", "10",
+                "--output-dir", directory,
+            ])
+        self.assertEqual(result, 2)
+        setter.assert_not_called()
 
     def test_main_restores_original_signal_handlers(self):
         import tempfile
@@ -295,6 +522,25 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(result, 3)
         self.assertEqual(harness.signal.getsignal(harness.signal.SIGINT), original_int)
         self.assertEqual(harness.signal.getsignal(harness.signal.SIGTERM), original_term)
+
+    def test_cli_refuses_to_raise_limit_if_process_group_survives(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "query_gpu", return_value=self.gpu), \
+             mock.patch.object(harness.os, "geteuid", return_value=0), \
+             mock.patch.object(
+                 harness, "run_point",
+                 side_effect=harness.WorkloadTerminationError("group remains alive"),
+             ), mock.patch.object(harness, "set_power_limit") as setter, \
+             mock.patch.object(harness, "verify_applied_limit") as verifier:
+            result = harness.main([
+                "run", "--gpu", "0", "--power-limits", "300", "--duration", "10",
+                "--output-dir", directory,
+            ])
+        self.assertEqual(result, 3)
+        setter.assert_not_called()
+        verifier.assert_not_called()
 
 
 if __name__ == "__main__":

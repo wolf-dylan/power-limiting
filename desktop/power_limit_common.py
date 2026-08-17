@@ -46,7 +46,11 @@ except ModuleNotFoundError:
 
 def safe_ceiling(info: GPUInfo) -> float:
     """Return the non-overridable desktop-app ceiling."""
-    return min(info.max_limit_w, info.default_limit_w * STRICT_FACTORY_POWER_FRACTION)
+    return min(
+        info.max_limit_w,
+        info.current_limit_w,
+        info.default_limit_w * STRICT_FACTORY_POWER_FRACTION,
+    )
 
 
 def validate_desktop_limit(info: GPUInfo, watts: float) -> float:
@@ -57,7 +61,7 @@ def validate_desktop_limit(info: GPUInfo, watts: float) -> float:
     if watts < info.min_limit_w or watts > ceiling:
         raise SafetyError(
             f"allowed range is {info.min_limit_w:g}..{ceiling:g} W "
-            "(driver minimum through strict 90% factory ceiling)"
+            "(driver minimum through the current administrative cap and strict 90% factory ceiling)"
         )
     return float(watts)
 
@@ -93,3 +97,49 @@ def preflight_power_change(
         if position + 1 < samples:
             time.sleep(delay)
     return readings
+
+
+def final_power_change_check(info: GPUInfo) -> GPUInfo:
+    """Repeat identity, process, and sensor checks immediately before a driver write."""
+    current = query_gpu(info.index)
+    if current.uuid != info.uuid or abs(current.current_limit_w - info.current_limit_w) > 1.0:
+        raise SafetyError("GPU identity or power limit changed after preflight")
+    if active_compute_processes(info.uuid):
+        raise SafetyError("active compute processes appeared after preflight")
+    row = sensor_row(info.uuid)
+    temperature, power = validate_live_sensors(row, info.uuid)
+    validate_hardware_guardrails(row, DEFAULT_MAX_TEMPERATURE_C, current.current_limit_w)
+    utilization = parse_number(row["utilization.gpu"], "utilization.gpu")
+    if temperature > MAX_COOLDOWN_TEMPERATURE_C:
+        raise SafetyError(f"GPU temperature rose after preflight: {temperature:g} C")
+    if power > MAX_IDLE_POWER_W:
+        raise SafetyError(f"GPU power rose after preflight: {power:g} W")
+    if utilization > MAX_IDLE_UTILIZATION_PERCENT:
+        raise SafetyError(f"GPU utilization rose after preflight: {utilization:g}%")
+    return current
+
+
+def validate_helper_payload(info: GPUInfo, target: float, payload: object,
+                            leased: bool) -> dict[str, object]:
+    """Validate every untrusted field returned by the privileged helper."""
+    if not isinstance(payload, dict):
+        raise SafetyError("helper returned a non-object response")
+    required = ("gpu_uuid", "previous_limit_w", "applied_limit_w", "changed")
+    if any(field not in payload for field in required):
+        raise SafetyError("helper response is missing required fields")
+    if payload["gpu_uuid"] != info.uuid or not isinstance(payload["changed"], bool):
+        raise SafetyError("helper response identity or state is invalid")
+    for field in ("previous_limit_w", "applied_limit_w"):
+        value = payload[field]
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))):
+            raise SafetyError(f"helper response {field} is invalid")
+    previous = float(payload["previous_limit_w"])
+    applied = float(payload["applied_limit_w"])
+    if not info.min_limit_w <= previous <= info.max_limit_w:
+        raise SafetyError("helper response previous limit is outside the driver range")
+    if abs(applied - target) > 1.0:
+        raise SafetyError("helper response does not match the requested limit")
+    if leased and payload.get("phase") != "applied":
+        raise SafetyError("helper did not establish a temporary lease")
+    return payload

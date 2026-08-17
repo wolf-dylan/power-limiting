@@ -35,6 +35,10 @@ MAX_TEST_POINTS = 8
 MIN_FREE_OUTPUT_BYTES = 100 * 1024 * 1024
 POWER_EXCESS_FRACTION = 0.05
 POWER_EXCESS_FLOOR_W = 5.0
+WORKLOAD_EXIT_GRACE_SECONDS = 30.0
+MAX_POINT_TELEMETRY_BYTES = 100 * 1024 * 1024
+PROCESS_TERM_GRACE_SECONDS = 3.0
+PROCESS_KILL_GRACE_SECONDS = 2.0
 QUERY_FIELDS = (
     "timestamp,index,uuid,name,pstate,temperature.gpu,temperature.gpu.tlimit,temperature.memory,"
     "power.draw,power.limit,enforced.power.limit,clocks.sm,clocks.mem,utilization.gpu,"
@@ -52,6 +56,10 @@ class SafetyError(RuntimeError):
 
 class HardwareGuardrailError(SafetyError):
     """Raised for a live reading that requires an immediate stop."""
+
+
+class WorkloadTerminationError(SafetyError):
+    """Raised when the complete workload process group cannot be confirmed stopped."""
 
 
 @dataclass(frozen=True)
@@ -98,8 +106,11 @@ def query_gpu(gpu: int) -> GPUInfo:
     if len(rows) != 1 or len(rows[0]) != 7:
         raise SafetyError("expected exactly one GPU from nvidia-smi")
     row = [item.strip() for item in rows[0]]
+    index_number = parse_number(row[0], "index")
+    if not index_number.is_integer():
+        raise SafetyError("nvidia-smi returned a non-integer GPU index")
     info = GPUInfo(
-        index=int(parse_number(row[0], "index")), name=row[1], uuid=row[2],
+        index=int(index_number), name=row[1], uuid=row[2],
         min_limit_w=parse_number(row[3], "power.min_limit"),
         max_limit_w=parse_number(row[4], "power.max_limit"),
         default_limit_w=parse_number(row[5], "power.default_limit"),
@@ -207,7 +218,7 @@ def active_compute_processes(uuid: str) -> list[dict[str, str]]:
     fields = ("gpu_uuid", "pid", "process_name", "used_memory")
     output = run_command([
         "nvidia-smi", f"--query-compute-apps={','.join(fields)}", "--format=csv,noheader,nounits"
-    ])
+    ], timeout=3)
     if not output:
         return []
     rows = []
@@ -220,12 +231,22 @@ def active_compute_processes(uuid: str) -> list[dict[str, str]]:
     return rows
 
 
-def require_idle_exclusive_gpu(info: GPUInfo, max_temperature: float,
-                               events: "EventLog", samples: int = 3) -> None:
+def require_idle_exclusive_gpu(
+    info: GPUInfo,
+    max_temperature: float,
+    events: "EventLog",
+    samples: int = 3,
+    cancel_event: Optional[threading.Event] = None,
+    overall_deadline: Optional[float] = None,
+) -> None:
     current = query_gpu(info.index)
     if current.uuid != info.uuid:
         raise SafetyError("GPU identity changed before idle preflight")
     for sample in range(samples):
+        if cancel_event is not None and cancel_event.is_set():
+            raise SafetyError("benchmark cancelled during idle preflight")
+        if overall_deadline is not None and time.monotonic() >= overall_deadline:
+            raise SafetyError("benchmark reached its overall safety timeout during idle preflight")
         processes = active_compute_processes(info.uuid)
         if processes:
             details = ", ".join(f"PID {item['pid']} ({item['process_name']})" for item in processes)
@@ -243,7 +264,10 @@ def require_idle_exclusive_gpu(info: GPUInfo, max_temperature: float,
         events.write("idle_preflight_sample", sample=sample + 1, temperature_c=temperature,
                      power_w=power, utilization_percent=utilization)
         if sample + 1 < samples:
-            time.sleep(1)
+            if cancel_event is not None:
+                cancel_event.wait(1)
+            else:
+                time.sleep(1)
 
 
 def require_output_capacity(path: Path) -> None:
@@ -269,10 +293,19 @@ class EventLog:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
+def best_effort_event(event_log: EventLog, event: str, **details: object) -> None:
+    """Record cleanup diagnostics without allowing log failure to alter cleanup."""
+    try:
+        event_log.write(event, **details)
+    except Exception:
+        pass
+
+
 class Monitor(threading.Thread):
     def __init__(self, uuid: str, csv_path: Path, event_log: EventLog, stop: threading.Event,
                  interval: float, max_temperature: float, expected_limit: float,
-                 reader: Callable[[str], dict[str, str]] = sensor_row):
+                 reader: Callable[[str], dict[str, str]] = sensor_row,
+                 enforce_exclusive: bool = False):
         super().__init__(daemon=True)
         self.uuid = uuid
         self.csv_path = csv_path
@@ -282,12 +315,18 @@ class Monitor(threading.Thread):
         self.max_temperature = max_temperature
         self.expected_limit = expected_limit
         self.reader = reader
+        self.enforce_exclusive = enforce_exclusive
+        self.expected_compute_pid: Optional[int] = None
         self.failure: Optional[str] = None
-        # Set after either one safe sample is durably logged or startup has failed.
+        # Set after either one safe sample is flushed to the log or startup has failed.
         self.ready = threading.Event()
+
+    def set_expected_compute_pid(self, pid: int) -> None:
+        self.expected_compute_pid = pid
 
     def run(self) -> None:
         consecutive_power_excess = 0
+        sample_count = 0
         try:
             with self.csv_path.open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
@@ -314,8 +353,29 @@ class Monitor(threading.Thread):
                                 )
                         else:
                             consecutive_power_excess = 0
+                        if self.enforce_exclusive:
+                            processes = active_compute_processes(self.uuid)
+                            allowed_pid = self.expected_compute_pid
+                            unexpected = [
+                                process for process in processes
+                                if allowed_pid is None or process.get("pid") != str(allowed_pid)
+                            ]
+                            if unexpected:
+                                details = ", ".join(
+                                    f"PID {process.get('pid', '?')} "
+                                    f"({process.get('process_name', '?')})"
+                                    for process in unexpected
+                                )
+                                raise HardwareGuardrailError(
+                                    f"unexpected compute process appeared during workload: {details}"
+                                )
+                        if handle.tell() >= MAX_POINT_TELEMETRY_BYTES:
+                            raise SafetyError("point telemetry reached its 100 MiB safety limit")
+                        if sample_count % 120 == 0:
+                            require_output_capacity(self.csv_path.parent)
                         writer.writerow(row)
                         handle.flush()
+                        sample_count += 1
                         self.ready.set()
                     except Exception as exc:  # watchdog converts reader/logging errors into a safe stop
                         message = str(exc)
@@ -341,28 +401,96 @@ class Monitor(threading.Thread):
             self.ready.set()
 
 
-def wait_until_cool(uuid: str, maximum: float, timeout: float, events: EventLog) -> None:
-    deadline = time.monotonic() + timeout
+def wait_until_cool(
+    uuid: str,
+    maximum: float,
+    timeout: float,
+    events: EventLog,
+    cancel_event: Optional[threading.Event] = None,
+    overall_deadline: Optional[float] = None,
+) -> None:
+    cooldown_deadline = time.monotonic() + timeout
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SafetyError("benchmark cancelled during cooldown")
+        if overall_deadline is not None and time.monotonic() >= overall_deadline:
+            raise SafetyError("benchmark reached its overall safety timeout during cooldown")
         row = sensor_row(uuid)
         temperature, _ = validate_live_sensors(row, uuid)
         if temperature <= maximum:
             return
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= cooldown_deadline:
             raise SafetyError(f"GPU did not cool below {maximum:g} C before timeout")
         events.write("cooling", temperature_c=temperature, target_c=maximum)
-        time.sleep(5)
+        wait_seconds = 5.0
+        if overall_deadline is not None:
+            wait_seconds = min(wait_seconds, max(0.0, overall_deadline - time.monotonic()))
+        if cancel_event is not None:
+            cancel_event.wait(wait_seconds)
+        else:
+            time.sleep(wait_seconds)
+
+
+def _process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                content = (entry / "stat").read_text(encoding="ascii")
+                fields = content[content.rfind(")") + 2:].split()
+                state = fields[0]
+                process_group = int(fields[2])
+            except (FileNotFoundError, PermissionError, IndexError, ValueError):
+                continue
+            if process_group == pgid and state != "Z":
+                return True
+        return False
+    except OSError:
+        # If /proc cannot be inspected, preserve the conservative killpg result.
+        return True
 
 
 def terminate_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
+    """Terminate the entire new-session workload group and verify it is gone."""
     try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=2)
+        pgid = process.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            if process.poll() is None:
+                process.wait(timeout=2)
+            return
+        deadline = time.monotonic() + PROCESS_TERM_GRACE_SECONDS
+        while _process_group_exists(pgid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if _process_group_exists(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if process.poll() is None:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired as exc:
+                raise WorkloadTerminationError(
+                    "workload leader did not exit after SIGKILL"
+                ) from exc
+        deadline = time.monotonic() + PROCESS_KILL_GRACE_SECONDS
+        while _process_group_exists(pgid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if _process_group_exists(pgid):
+            raise WorkloadTerminationError("workload process group remains alive after SIGKILL")
+    except WorkloadTerminationError:
+        raise
+    except Exception as exc:
+        raise WorkloadTerminationError(
+            f"could not verify workload process-group termination: {exc}"
+        ) from exc
 
 
 def workload_environment(uuid: str) -> dict[str, str]:
@@ -405,20 +533,62 @@ def verify_applied_limit(gpu: int, expected: float, expected_uuid: str) -> GPUIn
     return current
 
 
-def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespace,
-              point_dir: Path, events: EventLog) -> None:
+def run_workload_point(
+    info: GPUInfo,
+    limit: float,
+    workload: str,
+    args: argparse.Namespace,
+    point_dir: Path,
+    events: EventLog,
+    *,
+    apply_power_limit: bool,
+    workload_binary: Optional[Path] = None,
+    cancel_event: Optional[threading.Event] = None,
+    overall_deadline: Optional[float] = None,
+) -> None:
+    """Run and monitor one workload at either a new or already-applied limit."""
+    if overall_deadline is not None and not math.isfinite(overall_deadline):
+        raise SafetyError("overall benchmark deadline must be finite")
     point_dir.mkdir(parents=True, exist_ok=False)
-    wait_until_cool(info.uuid, args.cooldown_temperature, args.cooldown_timeout, events)
-    require_idle_exclusive_gpu(info, args.max_temperature, events)
-    set_power_limit(info.uuid, limit)
+    wait_until_cool(
+        info.uuid,
+        args.cooldown_temperature,
+        args.cooldown_timeout,
+        events,
+        cancel_event=cancel_event,
+        overall_deadline=overall_deadline,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        raise SafetyError("benchmark cancelled before idle preflight")
+    if overall_deadline is not None and time.monotonic() >= overall_deadline:
+        raise SafetyError("benchmark reached its overall safety timeout before idle preflight")
+    require_idle_exclusive_gpu(
+        info,
+        args.max_temperature,
+        events,
+        cancel_event=cancel_event,
+        overall_deadline=overall_deadline,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        raise SafetyError("benchmark cancelled before launch")
+    if overall_deadline is not None and time.monotonic() >= overall_deadline:
+        raise SafetyError("benchmark reached its overall safety timeout before launch")
+    if apply_power_limit:
+        set_power_limit(info.uuid, limit)
     verify_applied_limit(info.index, limit, info.uuid)
-    events.write("power_limit_applied", watts=limit, workload=workload)
+    events.write(
+        "power_limit_applied" if apply_power_limit else "power_limit_verified",
+        watts=limit,
+        workload=workload,
+    )
 
     stop = threading.Event()
     monitor = Monitor(info.uuid, point_dir / "telemetry.csv", events, stop,
-                      args.sample_interval, args.max_temperature, limit)
+                      args.sample_interval, args.max_temperature, limit,
+                      enforce_exclusive=True)
+    binary = workload_binary or Path(__file__).parent / "workloads" / "gemm_workload"
     command = [
-        str(Path(__file__).parent / "workloads" / "gemm_workload"),
+        str(binary),
         "--mode", workload, "--gpu-index", "0", "--duration", str(args.duration),
         "--matrix-size", str(args.matrix_size), "--precision", args.precision,
         "--output", str(point_dir / "workload.json"),
@@ -428,29 +598,69 @@ def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespa
          (point_dir / "workload.stderr.log").open("w", encoding="utf-8") as stderr:
         try:
             monitor.start()
-            if not monitor.ready.wait(timeout=20):
-                raise SafetyError("sensor monitor did not produce an initial sample within 20 seconds")
+            ready_deadline = time.monotonic() + 20
+            while not monitor.ready.wait(timeout=0.25):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SafetyError("benchmark cancelled during monitor startup")
+                if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                    raise SafetyError(
+                        "benchmark reached its overall safety timeout during monitor startup"
+                    )
+                if time.monotonic() >= ready_deadline:
+                    raise SafetyError(
+                        "sensor monitor did not produce an initial sample within 20 seconds"
+                    )
             if monitor.failure or stop.is_set():
                 raise SafetyError(monitor.failure or "sensor monitor stopped during startup")
             processes = active_compute_processes(info.uuid)
             if processes:
                 details = ", ".join(f"PID {item['pid']} ({item['process_name']})" for item in processes)
                 raise SafetyError(f"GPU acquired by another compute process before launch: {details}")
-            process = subprocess.Popen(
-                command, stdout=stdout, stderr=stderr, text=True, start_new_session=True,
-                env=workload_environment(info.uuid),
-            )
-            while process.poll() is None and not stop.wait(0.25):
-                pass
+            if monitor.failure or stop.is_set():
+                raise SafetyError(monitor.failure or "sensor monitor stopped before workload launch")
+            if cancel_event is not None and cancel_event.is_set():
+                raise SafetyError("benchmark cancelled immediately before launch")
+            if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                raise SafetyError("benchmark reached its overall safety timeout before launch")
+            old_mask = None
+            try:
+                if hasattr(signal, "pthread_sigmask"):
+                    old_mask = signal.pthread_sigmask(
+                        signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM)
+                    )
+                process = subprocess.Popen(
+                    command, stdout=stdout, stderr=stderr, text=True, start_new_session=True,
+                    env=workload_environment(info.uuid),
+                )
+                monitor.set_expected_compute_pid(process.pid)
+            finally:
+                if old_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+            workload_deadline = time.monotonic() + args.duration + WORKLOAD_EXIT_GRACE_SECONDS
+            while process.poll() is None and not stop.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SafetyError("benchmark cancelled by emergency stop")
+                now = time.monotonic()
+                if now >= workload_deadline:
+                    raise SafetyError("workload exceeded its duration and exit grace period")
+                if overall_deadline is not None and now >= overall_deadline:
+                    raise SafetyError("benchmark reached its overall safety timeout")
+                stop.wait(0.25)
             if stop.is_set():
                 terminate_process(process)
             return_code = process.wait()
         finally:
             stop.set()
+            cleanup_error = None
             if process is not None:
-                terminate_process(process)
+                try:
+                    terminate_process(process)
+                except Exception as exc:
+                    cleanup_error = exc
             if monitor.ident is not None:
                 monitor.join(timeout=max(5.0, args.sample_interval * 2))
+            if cleanup_error is not None:
+                raise cleanup_error
     if monitor.is_alive():
         raise SafetyError("sensor monitor did not stop")
     if monitor.failure:
@@ -459,6 +669,19 @@ def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespa
         raise SafetyError(f"{workload} workload failed with exit code {return_code}")
     validate_workload_result(point_dir / "workload.json", workload)
     events.write("test_point_complete", watts=limit, workload=workload)
+
+
+def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespace,
+              point_dir: Path, events: EventLog) -> None:
+    run_workload_point(
+        info,
+        limit,
+        workload,
+        args,
+        point_dir,
+        events,
+        apply_power_limit=True,
+    )
 
 
 def parse_limits(text: str) -> list[float]:
@@ -497,6 +720,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def validate_args(args: argparse.Namespace) -> None:
+    numeric_values = (
+        args.duration,
+        args.sample_interval,
+        args.max_temperature,
+        args.cooldown_temperature,
+        args.cooldown_timeout,
+    )
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(float(value)) for value in numeric_values):
+        raise SafetyError("all numeric test settings must be finite numbers")
     if args.duration < 10 or args.duration > MAX_TEST_DURATION_SECONDS:
         raise SafetyError(f"duration must be 10..{MAX_TEST_DURATION_SECONDS:g} s")
     if args.sample_interval < 0.2 or args.sample_interval > 1.0:
@@ -511,8 +744,8 @@ def validate_args(args: argparse.Namespace) -> None:
             f"cooldown temperature must be below max temperature and no higher than "
             f"{MAX_COOLDOWN_TEMPERATURE_C:g} C"
         )
-    if args.cooldown_timeout < 30:
-        raise SafetyError("cooldown timeout must be >= 30 s")
+    if args.cooldown_timeout < 30 or args.cooldown_timeout > 3600:
+        raise SafetyError("cooldown timeout must be 30..3600 s")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -571,7 +804,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         def request_stop(signum: int, _frame: object) -> None:
             nonlocal received_signal
             # Avoid file IO and locks in a signal handler; the normal abort path logs it.
+            if received_signal is not None:
+                return
             received_signal = signum
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             raise KeyboardInterrupt
 
         previous_sigint = signal.getsignal(signal.SIGINT)
@@ -591,23 +828,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         run_point(info, limit, workload, args, point, events)
             except BaseException as exc:
                 failure = exc
-                events.write("run_aborted", error=str(exc), signal=received_signal)
+                best_effort_event(events, "run_aborted", error=str(exc), signal=received_signal)
             finally:
                 # Once workloads are stopped, do not allow another signal to interrupt restoration.
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 if power_limit_may_have_changed:
-                    try:
-                        current = verify_applied_limit(info.index, info.current_limit_w, info.uuid)
-                        events.write("original_power_limit_already_set", watts=current.current_limit_w)
-                    except Exception:
+                    if isinstance(failure, WorkloadTerminationError):
+                        restore_failure = SafetyError(
+                            "workload process group is not confirmed stopped; refusing to raise "
+                            "the power limit until it is stopped"
+                        )
+                        best_effort_event(
+                            events, "CRITICAL_restore_deferred", error=str(restore_failure)
+                        )
+                    else:
                         try:
-                            set_power_limit(info.uuid, info.current_limit_w)
-                            verify_applied_limit(info.index, info.current_limit_w, info.uuid)
-                            events.write("original_power_limit_restored", watts=info.current_limit_w)
-                        except Exception as restore_exc:
-                            restore_failure = restore_exc
-                            events.write("CRITICAL_restore_failed", error=str(restore_exc))
+                            current = verify_applied_limit(info.index, info.current_limit_w, info.uuid)
+                        except Exception:
+                            try:
+                                set_power_limit(info.uuid, info.current_limit_w)
+                                verify_applied_limit(info.index, info.current_limit_w, info.uuid)
+                            except Exception as restore_exc:
+                                restore_failure = restore_exc
+                                best_effort_event(
+                                    events, "CRITICAL_restore_failed", error=str(restore_exc)
+                                )
+                            else:
+                                best_effort_event(
+                                    events, "original_power_limit_restored",
+                                    watts=info.current_limit_w,
+                                )
+                        else:
+                            best_effort_event(
+                                events, "original_power_limit_already_set",
+                                watts=current.current_limit_w,
+                            )
         finally:
             signal.signal(signal.SIGINT, previous_sigint)
             signal.signal(signal.SIGTERM, previous_sigterm)
