@@ -75,12 +75,15 @@ class SafetyTests(unittest.TestCase):
             self.assertTrue(stop.is_set())
             self.assertIn("reached cutoff", monitor.failure or "")
 
-    def test_monitor_stops_after_two_sensor_failures(self):
+    def test_monitor_stops_after_first_sensor_failure(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stop = threading.Event()
+            calls = 0
             def broken_reader(_uuid):
+                nonlocal calls
+                calls += 1
                 raise harness.SafetyError("sensor offline")
             monitor = harness.Monitor(self.gpu.uuid, root / "telemetry.csv",
                                       harness.EventLog(root / "events.jsonl"), stop, 0.01, 80, 400,
@@ -88,6 +91,7 @@ class SafetyTests(unittest.TestCase):
             monitor.start(); monitor.join(timeout=1)
             self.assertTrue(stop.is_set())
             self.assertEqual(monitor.failure, "sensor offline")
+            self.assertEqual(calls, 1)
 
     def test_monitor_stops_if_power_limit_changes(self):
         import tempfile
@@ -163,6 +167,29 @@ class SafetyTests(unittest.TestCase):
             harness.set_power_limit("GPU-safe", 300)
         command.assert_called_once_with(["nvidia-smi", "--id=GPU-safe", "--power-limit=300"])
 
+    def test_workload_environment_pins_verified_uuid(self):
+        with mock.patch.dict(harness.os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-wrong"}):
+            environment = harness.workload_environment("GPU-verified")
+        self.assertEqual(environment["CUDA_VISIBLE_DEVICES"], "GPU-verified")
+
+    def test_workload_result_requires_valid_finite_measurements(self):
+        import tempfile
+        valid = {"mode": "tensor", "device_name": self.gpu.name, "iterations": 10,
+                 "elapsed_seconds": 1.0, "tflops": 2.0, "checksum": 0.5, "finite": True}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            path.write_text(__import__("json").dumps(valid), encoding="utf-8")
+            self.assertEqual(harness.validate_workload_result(path, "tensor")["iterations"], 10)
+            valid["tflops"] = float("nan")
+            path.write_text(__import__("json").dumps(valid), encoding="utf-8")
+            with self.assertRaisesRegex(harness.SafetyError, "invalid measurements"):
+                harness.validate_workload_result(path, "tensor")
+            valid["tflops"] = 2.0
+            valid["iterations"] = True
+            path.write_text(__import__("json").dumps(valid), encoding="utf-8")
+            with self.assertRaisesRegex(harness.SafetyError, "non-numeric measurements"):
+                harness.validate_workload_result(path, "tensor")
+
     def test_workload_parser(self):
         self.assertEqual(harness.parse_workloads("cuda,tensor,cuda"), ["cuda", "tensor"])
         with self.assertRaises(Exception):
@@ -237,6 +264,37 @@ class SafetyTests(unittest.TestCase):
                                    "--duration", "10", "--output-dir", directory])
         self.assertEqual(result, 2)
         setter.assert_called_once_with(self.gpu.uuid, self.gpu.current_limit_w)
+
+    def test_main_restores_original_signal_handlers(self):
+        import tempfile
+        original_int = harness.signal.getsignal(harness.signal.SIGINT)
+        original_term = harness.signal.getsignal(harness.signal.SIGTERM)
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "query_gpu", return_value=self.gpu), \
+             mock.patch.object(harness.os, "geteuid", return_value=0), \
+             mock.patch.object(harness, "run_point", side_effect=harness.SafetyError("stop")), \
+             mock.patch.object(harness, "verify_applied_limit", return_value=self.gpu):
+            harness.main(["run", "--gpu", "0", "--power-limits", "300", "--duration", "10",
+                          "--output-dir", directory])
+        self.assertEqual(harness.signal.getsignal(harness.signal.SIGINT), original_int)
+        self.assertEqual(harness.signal.getsignal(harness.signal.SIGTERM), original_term)
+
+    def test_restore_failure_returns_critical_status_and_restores_handlers(self):
+        import tempfile
+        original_int = harness.signal.getsignal(harness.signal.SIGINT)
+        original_term = harness.signal.getsignal(harness.signal.SIGTERM)
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(harness, "query_gpu", return_value=self.gpu), \
+             mock.patch.object(harness.os, "geteuid", return_value=0), \
+             mock.patch.object(harness, "run_point", side_effect=harness.SafetyError("stop")), \
+             mock.patch.object(harness, "verify_applied_limit",
+                               side_effect=harness.SafetyError("not restored")), \
+             mock.patch.object(harness, "set_power_limit"):
+            result = harness.main(["run", "--gpu", "0", "--power-limits", "300",
+                                   "--duration", "10", "--output-dir", directory])
+        self.assertEqual(result, 3)
+        self.assertEqual(harness.signal.getsignal(harness.signal.SIGINT), original_int)
+        self.assertEqual(harness.signal.getsignal(harness.signal.SIGTERM), original_term)
 
 
 if __name__ == "__main__":

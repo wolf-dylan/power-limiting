@@ -1,0 +1,95 @@
+"""Shared safety policy for the RTX power-limit desktop application."""
+
+from __future__ import annotations
+
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+
+try:
+    from gpu_power_test import (
+        DEFAULT_MAX_TEMPERATURE_C,
+        GPUInfo,
+        MAX_COOLDOWN_TEMPERATURE_C,
+        MAX_IDLE_POWER_W,
+        MAX_IDLE_UTILIZATION_PERCENT,
+        STRICT_FACTORY_POWER_FRACTION,
+        SafetyError,
+        active_compute_processes,
+        parse_number,
+        query_gpu,
+        sensor_row,
+        validate_hardware_guardrails,
+        validate_live_sensors,
+    )
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from gpu_power_test import (  # type: ignore[no-redef]
+        DEFAULT_MAX_TEMPERATURE_C,
+        GPUInfo,
+        MAX_COOLDOWN_TEMPERATURE_C,
+        MAX_IDLE_POWER_W,
+        MAX_IDLE_UTILIZATION_PERCENT,
+        STRICT_FACTORY_POWER_FRACTION,
+        SafetyError,
+        active_compute_processes,
+        parse_number,
+        query_gpu,
+        sensor_row,
+        validate_hardware_guardrails,
+        validate_live_sensors,
+    )
+
+
+def safe_ceiling(info: GPUInfo) -> float:
+    """Return the non-overridable desktop-app ceiling."""
+    return min(info.max_limit_w, info.default_limit_w * STRICT_FACTORY_POWER_FRACTION)
+
+
+def validate_desktop_limit(info: GPUInfo, watts: float) -> float:
+    """Validate a requested limit independently of the currently applied cap."""
+    if isinstance(watts, bool) or not isinstance(watts, (int, float)) or not math.isfinite(watts):
+        raise SafetyError("power limit must be a finite number")
+    ceiling = safe_ceiling(info)
+    if watts < info.min_limit_w or watts > ceiling:
+        raise SafetyError(
+            f"allowed range is {info.min_limit_w:g}..{ceiling:g} W "
+            "(driver minimum through strict 90% factory ceiling)"
+        )
+    return float(watts)
+
+
+def preflight_power_change(
+    info: GPUInfo,
+    samples: int = 3,
+    delay: float = 1.0,
+    reader: Callable[[str], dict[str, str]] = sensor_row,
+) -> list[dict[str, str]]:
+    """Require three safe, idle samples immediately before a limit change."""
+    if samples != 3:
+        raise SafetyError("desktop power changes require exactly three preflight samples")
+    current = query_gpu(info.index)
+    if current.uuid != info.uuid:
+        raise SafetyError("GPU identity changed before power-limit preflight")
+    readings = []
+    for position in range(samples):
+        processes = active_compute_processes(info.uuid)
+        if processes:
+            raise SafetyError("active compute processes prevent a power-limit change")
+        row = reader(info.uuid)
+        temperature, power = validate_live_sensors(row, info.uuid)
+        validate_hardware_guardrails(row, DEFAULT_MAX_TEMPERATURE_C, current.current_limit_w)
+        utilization = parse_number(row["utilization.gpu"], "utilization.gpu")
+        if temperature > MAX_COOLDOWN_TEMPERATURE_C:
+            raise SafetyError(f"GPU temperature is too high: {temperature:g} C")
+        if power > MAX_IDLE_POWER_W:
+            raise SafetyError(f"GPU idle power is too high: {power:g} W")
+        if utilization > MAX_IDLE_UTILIZATION_PERCENT:
+            raise SafetyError(f"GPU utilization is too high: {utilization:g}%")
+        readings.append(row)
+        if position + 1 < samples:
+            time.sleep(delay)
+    return readings

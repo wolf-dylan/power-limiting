@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RTX Power Limiter
+Comment=Guarded power-limit control and live GPU telemetry
+Exec=/usr/libexec/rtx-power-limiting/power_limit_ui.py
+Icon=preferences-system-power
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=true
