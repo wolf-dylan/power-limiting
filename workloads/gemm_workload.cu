@@ -99,6 +99,10 @@ int main(int argc, char **argv) {
         if (getppid() != original_parent)
             throw std::runtime_error("controller disappeared during workload startup");
         Options options = parse_options(argc, argv);
+        int visible_devices = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&visible_devices));
+        if (visible_devices != 1)
+            throw std::runtime_error("isolation failure: expected exactly one visible CUDA device");
         CUDA_CHECK(cudaSetDevice(options.gpu_index));
         cudaDeviceProp properties{};
         CUDA_CHECK(cudaGetDeviceProperties(&properties, options.gpu_index));

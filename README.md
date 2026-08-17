@@ -101,7 +101,7 @@ The two built-in workloads exercise distinct paths:
 1. `cuda` uses cuBLAS strict/pedantic FP32 GEMM, repeatedly synchronizes the CUDA stream, and measures iterations and TFLOP/s.
 2. `tensor` uses cuBLAS FP16 tensor operations, or TF32 tensor math when `--precision fp32` is selected.
 
-Both verify finite results at intervals. The monitor runs independently, logs one safe sensor sample before the workload is allowed to start, and then queries real `nvidia-smi` sensors continuously. It terminates the child if telemetry fails twice consecutively, logging fails, GPU identity changes, the reported limit changes, or the configured thermal ceiling is reached. A limit is tested only after the driver reports that it was applied.
+Both verify finite results at intervals. The monitor runs independently, logs one safe sensor sample before the workload is allowed to start, and then queries real `nvidia-smi` sensors continuously. It terminates the child on the first telemetry failure, logging failure, GPU identity change, reported-limit change, or configured thermal ceiling. Sensor commands have a dedicated three-second timeout. A limit is tested only after the driver reports that it was applied.
 
 ## Non-overridable guardrails
 

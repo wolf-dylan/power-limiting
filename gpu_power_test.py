@@ -148,7 +148,7 @@ def sensor_row(uuid: str) -> dict[str, str]:
     output = run_command([
         "nvidia-smi", f"--id={uuid}", f"--query-gpu={QUERY_FIELDS}",
         "--format=csv,noheader,nounits",
-    ])
+    ], timeout=3)
     rows = list(csv.reader(output.splitlines()))
     if len(rows) != 1 or len(rows[0]) != len(CSV_COLUMNS):
         raise SafetyError("incomplete or ambiguous sensor response")
@@ -287,7 +287,6 @@ class Monitor(threading.Thread):
         self.ready = threading.Event()
 
     def run(self) -> None:
-        consecutive_failures = 0
         consecutive_power_excess = 0
         try:
             with self.csv_path.open("w", newline="", encoding="utf-8") as handle:
@@ -317,25 +316,19 @@ class Monitor(threading.Thread):
                             consecutive_power_excess = 0
                         writer.writerow(row)
                         handle.flush()
-                        consecutive_failures = 0
                         self.ready.set()
                     except Exception as exc:  # watchdog converts reader/logging errors into a safe stop
-                        consecutive_failures += 1
                         message = str(exc)
-                        fatal_reading = isinstance(exc, HardwareGuardrailError) or any(
-                            marker in message for marker in ("identity changed", "implausible")
-                        )
                         try:
                             self.event_log.write("sensor_error", error=message,
-                                                 consecutive=consecutive_failures)
+                                                 consecutive=1)
                         except Exception as log_exc:
                             self.failure = f"event logging failed: {log_exc}"
                             self.stop_event.set()
                             break
-                        if fatal_reading or consecutive_failures >= 2:
-                            self.failure = message
-                            self.stop_event.set()
-                            break
+                        self.failure = message
+                        self.stop_event.set()
+                        break
                     self.stop_event.wait(max(0.0, self.interval - (time.monotonic() - started)))
         except Exception as exc:
             self.failure = f"telemetry logger failed: {exc}"
@@ -366,10 +359,41 @@ def terminate_process(process: subprocess.Popen[str]) -> None:
         return
     process.terminate()
     try:
-        process.wait(timeout=10)
+        process.wait(timeout=3)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.wait(timeout=5)
+        process.wait(timeout=2)
+
+
+def workload_environment(uuid: str) -> dict[str, str]:
+    environment = os.environ.copy()
+    environment["CUDA_VISIBLE_DEVICES"] = uuid
+    return environment
+
+
+def validate_workload_result(path: Path, expected_mode: str) -> dict[str, object]:
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SafetyError(f"invalid workload result: {exc}") from exc
+    required = ("mode", "device_name", "iterations", "elapsed_seconds", "tflops", "checksum", "finite")
+    if not isinstance(result, dict) or any(field not in result for field in required):
+        raise SafetyError("workload result is missing required fields")
+    if (result["mode"] != expected_mode or not isinstance(result["device_name"], str)
+            or not SUPPORTED_NAME.search(result["device_name"])):
+        raise SafetyError("workload result identity or mode mismatch")
+    iterations = result["iterations"]
+    measurements = [result[field] for field in ("elapsed_seconds", "tflops", "checksum")]
+    if (not isinstance(iterations, int) or isinstance(iterations, bool) or iterations <= 0
+            or any(not isinstance(value, (int, float)) or isinstance(value, bool)
+                   for value in measurements)):
+        raise SafetyError("workload result contains non-numeric measurements")
+    numeric = [float(iterations), *(float(value) for value in measurements)]
+    if not all(math.isfinite(value) for value in numeric) or numeric[1] <= 0 or numeric[2] <= 0:
+        raise SafetyError("workload result contains invalid measurements")
+    if result["finite"] is not True:
+        raise SafetyError("workload result failed its finite-value check")
+    return result
 
 
 def verify_applied_limit(gpu: int, expected: float, expected_uuid: str) -> GPUInfo:
@@ -395,7 +419,7 @@ def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespa
                       args.sample_interval, args.max_temperature, limit)
     command = [
         str(Path(__file__).parent / "workloads" / "gemm_workload"),
-        "--mode", workload, "--gpu-index", str(info.index), "--duration", str(args.duration),
+        "--mode", workload, "--gpu-index", "0", "--duration", str(args.duration),
         "--matrix-size", str(args.matrix_size), "--precision", args.precision,
         "--output", str(point_dir / "workload.json"),
     ]
@@ -412,7 +436,10 @@ def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespa
             if processes:
                 details = ", ".join(f"PID {item['pid']} ({item['process_name']})" for item in processes)
                 raise SafetyError(f"GPU acquired by another compute process before launch: {details}")
-            process = subprocess.Popen(command, stdout=stdout, stderr=stderr, text=True, start_new_session=True)
+            process = subprocess.Popen(
+                command, stdout=stdout, stderr=stderr, text=True, start_new_session=True,
+                env=workload_environment(info.uuid),
+            )
             while process.poll() is None and not stop.wait(0.25):
                 pass
             if stop.is_set():
@@ -430,6 +457,7 @@ def run_point(info: GPUInfo, limit: float, workload: str, args: argparse.Namespa
         raise SafetyError(monitor.failure)
     if return_code != 0:
         raise SafetyError(f"{workload} workload failed with exit code {return_code}")
+    validate_workload_result(point_dir / "workload.json", workload)
     events.write("test_point_complete", watts=limit, workload=workload)
 
 
@@ -546,34 +574,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             received_signal = signum
             raise KeyboardInterrupt
 
+        previous_sigint = signal.getsignal(signal.SIGINT)
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGINT, request_stop)
         signal.signal(signal.SIGTERM, request_stop)
         failure: Optional[BaseException] = None
         power_limit_may_have_changed = False
+        restore_failure: Optional[Exception] = None
         try:
-            for limit in limits:
-                for workload in args.workloads:
-                    point = run_dir / f"{limit:g}W-{workload}"
-                    # Mark before the call: a tool can apply a setting yet fail while reporting it.
-                    power_limit_may_have_changed = True
-                    run_point(info, limit, workload, args, point, events)
-        except BaseException as exc:
-            failure = exc
-            events.write("run_aborted", error=str(exc), signal=received_signal)
-        finally:
-            if power_limit_may_have_changed:
-                try:
-                    current = verify_applied_limit(info.index, info.current_limit_w, info.uuid)
-                    events.write("original_power_limit_already_set", watts=current.current_limit_w)
-                except Exception:
+            try:
+                for limit in limits:
+                    for workload in args.workloads:
+                        point = run_dir / f"{limit:g}W-{workload}"
+                        # Mark before the call: a tool can apply a setting yet fail while reporting it.
+                        power_limit_may_have_changed = True
+                        run_point(info, limit, workload, args, point, events)
+            except BaseException as exc:
+                failure = exc
+                events.write("run_aborted", error=str(exc), signal=received_signal)
+            finally:
+                # Once workloads are stopped, do not allow another signal to interrupt restoration.
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                if power_limit_may_have_changed:
                     try:
-                        set_power_limit(info.uuid, info.current_limit_w)
-                        verify_applied_limit(info.index, info.current_limit_w, info.uuid)
-                        events.write("original_power_limit_restored", watts=info.current_limit_w)
-                    except Exception as restore_exc:
-                        events.write("CRITICAL_restore_failed", error=str(restore_exc))
-                        print(f"CRITICAL: could not verify power-limit restoration: {restore_exc}", file=sys.stderr)
-                        return 3
+                        current = verify_applied_limit(info.index, info.current_limit_w, info.uuid)
+                        events.write("original_power_limit_already_set", watts=current.current_limit_w)
+                    except Exception:
+                        try:
+                            set_power_limit(info.uuid, info.current_limit_w)
+                            verify_applied_limit(info.index, info.current_limit_w, info.uuid)
+                            events.write("original_power_limit_restored", watts=info.current_limit_w)
+                        except Exception as restore_exc:
+                            restore_failure = restore_exc
+                            events.write("CRITICAL_restore_failed", error=str(restore_exc))
+        finally:
+            signal.signal(signal.SIGINT, previous_sigint)
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        if restore_failure is not None:
+            print(f"CRITICAL: could not verify power-limit restoration: {restore_failure}", file=sys.stderr)
+            return 3
         if failure:
             raise SafetyError(str(failure))
         events.write("run_complete")
