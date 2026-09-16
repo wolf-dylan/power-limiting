@@ -3,4 +3,5 @@ __pycache__/
 .pytest_cache/
 *.pyc
 results/
+benchmarks/
 workloads/gemm_workload

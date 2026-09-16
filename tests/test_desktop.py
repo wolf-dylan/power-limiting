@@ -1,10 +1,12 @@
 from pathlib import Path
+import csv
 import io
 import json
 import math
 import os
 import tempfile
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -12,6 +14,99 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
 import power_limit_common as common
 import power_limit_helper as helper
+import power_limit_ui as ui
+from telemetry_history import TelemetryHistory
+
+
+class TelemetryHistoryTests(unittest.TestCase):
+    def test_history_keeps_only_the_newest_samples(self):
+        history = TelemetryHistory(max_samples=3)
+        for second in range(5):
+            history.append(second, 30 + second, 50 + second, second, 1000 + second, 300)
+        samples = history.snapshot()
+        self.assertEqual([sample.timestamp for sample in samples], [2.0, 3.0, 4.0])
+        self.assertEqual(samples[-1].power_w, 54.0)
+        self.assertEqual(samples[-1].memory_clock_mhz, 1004.0)
+
+    def test_history_rejects_invalid_graph_values(self):
+        history = TelemetryHistory()
+        for values in (
+            (0, 30, 50, 101, 1000, 300),
+            (0, 30, -1, 0, 1000, 300),
+            (0, 30, 50, 0, -1, 300),
+            (0, 30, 50, 0, 1000, 0),
+            (0, float("nan"), 50, 0, 1000, 300),
+        ):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                history.append(*values)
+
+
+class SessionLogTests(unittest.TestCase):
+    def test_recording_is_explicit_and_each_file_has_clean_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": directory}
+        ), mock.patch.object(ui, "require_output_capacity"):
+            log = ui.SessionLog()
+            row = {field: f"value-{field}" for field in ui.CSV_COLUMNS}
+
+            self.assertFalse(log.sensor(row))
+            self.assertEqual(list(log.directory.glob("telemetry-*.csv")), [])
+
+            first = log.start_recording()
+            self.assertTrue(log.sensor(row))
+            stopped = log.stop_recording()
+            self.assertEqual(stopped, (first, 1))
+            self.assertFalse(log.sensor(row))
+
+            second = log.start_recording()
+            self.assertNotEqual(first, second)
+            self.assertEqual(log.stop_recording(), (second, 0))
+
+            with first.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows, [row])
+            with second.open(newline="", encoding="utf-8") as handle:
+                self.assertEqual(list(csv.DictReader(handle)), [])
+
+    def test_start_rejects_an_already_active_recording(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": directory}
+        ), mock.patch.object(ui, "require_output_capacity"):
+            log = ui.SessionLog()
+            log.start_recording()
+            with self.assertRaisesRegex(common.SafetyError, "already active"):
+                log.start_recording()
+
+
+class FurMarkIntegrationTests(unittest.TestCase):
+    def test_furmark_command_is_timed_uncapped_and_exports_results(self):
+        command = ui.furmark_command(
+            Path("/opt/furmark/furmark"), 2, 120, Path("/tmp/furmark-results")
+        )
+        self.assertEqual(command[0], "/opt/furmark/furmark")
+        self.assertEqual(command[command.index("--gpu-index") + 1], "2")
+        self.assertEqual(command[command.index("--width") + 1], "3840")
+        self.assertEqual(command[command.index("--height") + 1], "2160")
+        self.assertEqual(command[command.index("--vsync") + 1], "0")
+        self.assertEqual(command[command.index("--duration-ms") + 1], "120000")
+        self.assertEqual(
+            command[command.index("--export-dir") + 1], "/tmp/furmark-results"
+        )
+        self.assertIn("--benchmark", command)
+        self.assertIn("--no-score-box", command)
+
+    def test_emergency_stop_defers_lease_release_until_workload_cleanup(self):
+        window = mock.Mock()
+        window.benchmarking = True
+        window.lease_active = True
+        window.benchmark_stop = threading.Event()
+        window.lease_release = threading.Event()
+        window.lease_error = None
+
+        ui.PowerLimitWindow._emergency_stop(window, mock.Mock())
+
+        self.assertTrue(window.benchmark_stop.is_set())
+        self.assertFalse(window.lease_release.is_set())
 
 
 class DesktopSafetyTests(unittest.TestCase):
@@ -45,20 +140,21 @@ class DesktopSafetyTests(unittest.TestCase):
         row.update(updates)
         return row
 
-    def test_desktop_ceiling_is_strict_factory_fraction(self):
+    def test_desktop_ceiling_reaches_factory_limit(self):
         uncapped = common.GPUInfo(
             self.gpu.index, self.gpu.name, self.gpu.uuid,
             self.gpu.min_limit_w, self.gpu.max_limit_w, self.gpu.default_limit_w, 600.0,
         )
-        self.assertEqual(common.safe_ceiling(uncapped), 540.0)
+        self.assertEqual(common.safe_ceiling(uncapped), 600.0)
         self.assertEqual(common.validate_desktop_limit(uncapped, 540), 540.0)
-        with self.assertRaisesRegex(common.SafetyError, "strict 90%"):
-            common.validate_desktop_limit(uncapped, 541)
-
-    def test_desktop_never_raises_an_existing_administrative_cap(self):
-        self.assertEqual(common.validate_desktop_limit(self.gpu, 300), 300.0)
+        self.assertEqual(common.validate_desktop_limit(uncapped, 600), 600.0)
         with self.assertRaises(common.SafetyError):
-            common.validate_desktop_limit(self.gpu, 301)
+            common.validate_desktop_limit(uncapped, 601)
+
+    def test_desktop_can_raise_a_lower_current_limit(self):
+        self.assertEqual(common.validate_desktop_limit(self.gpu, 300), 300.0)
+        self.assertEqual(common.validate_desktop_limit(self.gpu, 540), 540.0)
+        self.assertEqual(common.validate_desktop_limit(self.gpu, 600), 600.0)
         with self.assertRaises(common.SafetyError):
             common.validate_desktop_limit(self.gpu, float("nan"))
         with self.assertRaises(common.SafetyError):
@@ -384,6 +480,17 @@ class DesktopSafetyTests(unittest.TestCase):
             self.assertEqual(os.stat(journal).st_mode & 0o777, 0o600)
             self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)
 
+    def test_recovery_does_not_block_on_an_active_lease(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(helper, "LEASE_DIRECTORY", Path(directory)), \
+             mock.patch.object(helper, "validate_policykit_request"), \
+             mock.patch.object(helper, "query_gpu", return_value=self.gpu), \
+             mock.patch.object(helper.fcntl, "flock", side_effect=BlockingIOError), \
+             self.assertRaisesRegex(common.SafetyError, "active lease is still restoring"):
+            _lock, journal = helper.lease_paths(self.gpu.uuid)
+            journal.write_text("{}", encoding="utf-8")
+            helper.recover_existing_lease(self.gpu.index, self.gpu.uuid)
+
 
 class GuardianPrimitiveTests(unittest.TestCase):
     def test_guardian_is_released_only_after_confirmed_cleanup(self):
@@ -393,7 +500,7 @@ class GuardianPrimitiveTests(unittest.TestCase):
             helper.finish_lease_guardian(12, 34, True)
             write.assert_called_once_with(34, b"D")
             close.assert_called_once_with(34)
-            waitpid.assert_called_once_with(12, 0)
+            waitpid.assert_called_once_with(12, os.WNOHANG)
 
         with mock.patch.object(helper.os, "write") as write, \
              mock.patch.object(helper.os, "close"), \

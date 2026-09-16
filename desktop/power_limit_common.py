@@ -16,7 +16,6 @@ try:
         MAX_COOLDOWN_TEMPERATURE_C,
         MAX_IDLE_POWER_W,
         MAX_IDLE_UTILIZATION_PERCENT,
-        STRICT_FACTORY_POWER_FRACTION,
         SafetyError,
         active_compute_processes,
         parse_number,
@@ -33,7 +32,6 @@ except ModuleNotFoundError:
         MAX_COOLDOWN_TEMPERATURE_C,
         MAX_IDLE_POWER_W,
         MAX_IDLE_UTILIZATION_PERCENT,
-        STRICT_FACTORY_POWER_FRACTION,
         SafetyError,
         active_compute_processes,
         parse_number,
@@ -45,12 +43,11 @@ except ModuleNotFoundError:
 
 
 def safe_ceiling(info: GPUInfo) -> float:
-    """Return the non-overridable desktop-app ceiling."""
-    return min(
-        info.max_limit_w,
-        info.current_limit_w,
-        info.default_limit_w * STRICT_FACTORY_POWER_FRACTION,
-    )
+    """Return the driver's factory ceiling for the desktop control."""
+    # The desktop control may select the full factory/default limit. The
+    # minimum remains the driver-reported minimum; don't use the current
+    # limit here because that would prevent raising a limit after lowering it.
+    return min(info.max_limit_w, info.default_limit_w)
 
 
 def validate_desktop_limit(info: GPUInfo, watts: float) -> float:
@@ -61,7 +58,7 @@ def validate_desktop_limit(info: GPUInfo, watts: float) -> float:
     if watts < info.min_limit_w or watts > ceiling:
         raise SafetyError(
             f"allowed range is {info.min_limit_w:g}..{ceiling:g} W "
-            "(driver minimum through the current administrative cap and strict 90% factory ceiling)"
+            "(driver minimum through the driver's factory ceiling)"
         )
     return float(watts)
 

@@ -196,6 +196,26 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(harness.SafetyError, "non-numeric measurements"):
                 harness.validate_workload_result(path, "tensor")
 
+    def test_workload_sensor_summary_calculates_power_relative_metrics(self):
+        import tempfile
+
+        result = {
+            "mode": "cuda", "device_name": self.gpu.name, "iterations": 10,
+            "elapsed_seconds": 2.0, "tflops": 50.0, "checksum": 1.0, "finite": True,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            telemetry = Path(directory) / "telemetry.csv"
+            telemetry.write_text(
+                "power.draw,temperature.gpu,utilization.gpu\n"
+                "400,60,90\n500,70,100\n", encoding="utf-8"
+            )
+            summary = harness.summarize_workload_sensors(telemetry, result, 600)
+        self.assertEqual(summary["sensor_samples"], 2)
+        self.assertEqual(summary["average_power_w"], 450.0)
+        self.assertEqual(summary["average_power_fraction_of_limit"], 0.75)
+        self.assertAlmostEqual(summary["tflops_per_watt"], 50.0 / 450.0)
+        self.assertAlmostEqual(summary["tflops_per_100w_of_limit"], 50.0 / 6)
+
     def test_workload_parser(self):
         self.assertEqual(harness.parse_workloads("cuda,tensor,cuda"), ["cuda", "tensor"])
         with self.assertRaises(Exception):
@@ -234,6 +254,27 @@ class SafetyTests(unittest.TestCase):
                 self.gpu.uuid, 45, 30, mock.Mock(), cancel_event=stop
             )
         reader.assert_not_called()
+
+    def test_cooldown_waits_for_residual_power_and_utilization(self):
+        cooling = self.sensor_row(**{
+            "temperature.gpu": "40", "power.draw": "114.67",
+            "utilization.gpu": "20",
+        })
+        idle = self.sensor_row(**{
+            "temperature.gpu": "40", "power.draw": "25",
+            "utilization.gpu": "0",
+        })
+        events = mock.Mock()
+        with mock.patch.object(harness, "sensor_row", side_effect=[cooling, idle]), \
+             mock.patch.object(harness.time, "monotonic", return_value=0), \
+             mock.patch.object(harness.time, "sleep") as sleeper:
+            harness.wait_until_cool(self.gpu.uuid, 45, 30, events)
+        sleeper.assert_called_once_with(5.0)
+        events.write.assert_called_once_with(
+            "cooling", temperature_c=40.0, target_c=45, power_w=114.67,
+            target_power_w=harness.MAX_IDLE_POWER_W, utilization_percent=20.0,
+            target_utilization_percent=harness.MAX_IDLE_UTILIZATION_PERCENT,
+        )
 
     def test_expired_overall_deadline_prevents_idle_check_and_launch(self):
         import tempfile
@@ -276,6 +317,54 @@ class SafetyTests(unittest.TestCase):
                 monitor.join(timeout=1)
             self.assertTrue(stop.is_set())
             self.assertIn("unexpected compute process", monitor.failure or "")
+
+    def test_monitor_allows_profiler_child_in_workload_process_group(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stop = threading.Event()
+
+            def read_once(_uuid):
+                stop.set()
+                return self.sensor_row()
+
+            with mock.patch.object(harness, "active_compute_processes", return_value=[
+                {"pid": "43", "process_name": "gemm_workload", "gpu_uuid": self.gpu.uuid}
+            ]), mock.patch.object(harness.os, "getpgid", return_value=42):
+                monitor = harness.Monitor(
+                    self.gpu.uuid, root / "telemetry.csv",
+                    harness.EventLog(root / "events.jsonl"), stop, 0.01, 75, 400,
+                    reader=read_once, enforce_exclusive=True,
+                )
+                monitor.set_expected_compute_pid(42)
+                monitor.start()
+                monitor.join(timeout=1)
+            self.assertIsNone(monitor.failure)
+
+    def test_monitor_process_check_waits_for_launch_registration(self):
+        monitor = harness.Monitor(
+            self.gpu.uuid, Path("unused.csv"), mock.Mock(), threading.Event(),
+            0.5, 75, 400, enforce_exclusive=True,
+        )
+        checked = threading.Event()
+        result = []
+
+        def check_processes():
+            result.extend(monitor._unexpected_compute_processes())
+            checked.set()
+
+        monitor.begin_compute_process_launch()
+        with mock.patch.object(harness, "active_compute_processes", return_value=[
+            {"pid": "43", "process_name": "gemm_workload", "gpu_uuid": self.gpu.uuid}
+        ]), mock.patch.object(harness.os, "getpgid", return_value=42):
+            checker = threading.Thread(target=check_processes)
+            checker.start()
+            self.assertFalse(checked.wait(0.05))
+            monitor.finish_compute_process_launch(42)
+            checker.join(timeout=1)
+        self.assertTrue(checked.is_set())
+        self.assertEqual(result, [])
 
     def test_process_group_cleanup_escalates_to_sigkill(self):
         process = mock.Mock(pid=1234)

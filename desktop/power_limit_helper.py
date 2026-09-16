@@ -31,6 +31,7 @@ PR_SET_PDEATHSIG = 1
 LEASE_MIN_SECONDS = 30
 LEASE_MAX_SECONDS = 900
 RESTORE_RETRY_SECONDS = 600
+GUARDIAN_LEASE_GRACE_SECONDS = 15
 LEASE_DIRECTORY = Path("/run/rtx-power-limiter")
 BLOCKED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
@@ -91,7 +92,12 @@ def recover_existing_lease(gpu_index: int, expected_uuid: str) -> dict[str, obje
     except (OSError, json.JSONDecodeError) as exc:
         raise SafetyError(f"lease recovery record cannot be read safely: {exc}") from exc
     with _lock_path.open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SafetyError(
+                "the active lease is still restoring; retry recovery after it finishes"
+            ) from exc
         result = restore_with_signals_deferred(info, record, journal_path)
     if result.get("restored") is not True:
         raise SafetyError(f"recorded lease was not restored: {result.get('reason', 'unknown')}")
@@ -320,7 +326,7 @@ def restore_with_signals_deferred(info, record: dict[str, object],
 
 
 def start_lease_guardian(info, record: dict[str, object], journal_path: Path,
-                         lease_seconds: int) -> tuple[int, int]:
+                         lease_seconds: int, lease_lock_fd: int) -> tuple[int, int]:
     """Fork an independent root process that restores if the helper disappears."""
     control_read, control_write = os.pipe()
     guardian_pid = os.fork()
@@ -331,17 +337,33 @@ def start_lease_guardian(info, record: dict[str, object], journal_path: Path,
     # Child: never return into the PolicyKit helper control flow.
     try:
         os.close(control_write)
+        # Do not retain the parent's flock through fork. The guardian opens a
+        # separate descriptor below so it can only restore after the helper
+        # releases exclusive ownership.
+        os.close(lease_lock_fd)
         libc = ctypes.CDLL(None, use_errno=True)
         libc.prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0)
         for signum in BLOCKED_SIGNALS:
             signal.signal(signum, signal.SIG_IGN)
-        timeout = lease_seconds
+        # Give the owning helper the first opportunity to handle a normal
+        # lease expiry. EOF still wakes the guardian immediately if the helper
+        # dies, while the grace avoids concurrent restoration attempts.
+        timeout = lease_seconds + GUARDIAN_LEASE_GRACE_SECONDS
         readable, _, _ = select.select([control_read], [], [], timeout)
         command = os.read(control_read, 1) if readable else b""
         if command == b"D":
             os._exit(0)
-        current = query_gpu(info.index)
-        result = restore_with_signals_deferred(current, record, journal_path)
+        lock_path, _ = lease_paths(info.uuid)
+        with lock_path.open("a+", encoding="utf-8") as guardian_lock:
+            fcntl.flock(guardian_lock, fcntl.LOCK_EX)
+            # The helper may have completed restoration and sent dismissal
+            # while the guardian was waiting for the independent lock.
+            readable, _, _ = select.select([control_read], [], [], 0)
+            command = os.read(control_read, 1) if readable else b""
+            if command == b"D":
+                os._exit(0)
+            current = query_gpu(info.index)
+            result = restore_with_signals_deferred(current, record, journal_path)
         if result.get("restored") or result.get("reason") == "limit changed externally":
             os._exit(0)
         syslog.syslog(syslog.LOG_CRIT, f"RTX lease guardian could not restore: {result}")
@@ -366,7 +388,9 @@ def finish_lease_guardian(guardian_pid: int, control_write: int,
             pass
     if cleanup_confirmed:
         try:
-            os.waitpid(guardian_pid, 0)
+            # Cleanup is already verified. Reap an exited guardian without
+            # letting a delayed guardian hold the PolicyKit request open.
+            os.waitpid(guardian_pid, os.WNOHANG)
         except (ChildProcessError, OSError):
             pass
 
@@ -429,7 +453,7 @@ def run_leased_limit(gpu_index: int, expected_uuid: str, watts: float,
         write_lease_journal(journal_path, record)
         try:
             guardian_pid, guardian_control = start_lease_guardian(
-                info, record, journal_path, lease_seconds
+                info, record, journal_path, lease_seconds, lock.fileno()
             )
         except BaseException:
             remove_lease_journal(journal_path)

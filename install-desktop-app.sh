@@ -17,6 +17,7 @@ fi
 
 install -d -o root -g root -m 0755 "$TARGET_DIR"
 install -o root -g root -m 0644 "$SOURCE_DIR/desktop/power_limit_common.py" "$TARGET_DIR/power_limit_common.py"
+install -o root -g root -m 0644 "$SOURCE_DIR/desktop/telemetry_history.py" "$TARGET_DIR/telemetry_history.py"
 install -o root -g root -m 0644 "$SOURCE_DIR/gpu_power_test.py" "$TARGET_DIR/gpu_power_test.py"
 install -o root -g root -m 0755 "$WORKLOAD" "$TARGET_DIR/gemm_workload"
 install -o root -g root -m 0755 "$SOURCE_DIR/desktop/power_limit_helper.py" "$TARGET_DIR/power_limit_helper.py"

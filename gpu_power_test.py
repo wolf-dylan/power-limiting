@@ -316,13 +316,45 @@ class Monitor(threading.Thread):
         self.expected_limit = expected_limit
         self.reader = reader
         self.enforce_exclusive = enforce_exclusive
-        self.expected_compute_pid: Optional[int] = None
+        self.expected_compute_pgid: Optional[int] = None
+        self._compute_process_lock = threading.Lock()
         self.failure: Optional[str] = None
         # Set after either one safe sample is flushed to the log or startup has failed.
         self.ready = threading.Event()
 
     def set_expected_compute_pid(self, pid: int) -> None:
-        self.expected_compute_pid = pid
+        # Workloads are launched in a new session, so the launcher PID is also
+        # the process-group ID. Profilers such as ncu execute the CUDA workload
+        # as a child in that same group; allow those children without allowing
+        # unrelated GPU work.
+        self.expected_compute_pgid = pid
+
+    def begin_compute_process_launch(self) -> None:
+        """Exclude monitor process checks until a new process group is registered."""
+        self._compute_process_lock.acquire()
+
+    def finish_compute_process_launch(self, pid: int) -> None:
+        self.expected_compute_pgid = pid
+        self._compute_process_lock.release()
+
+    def cancel_compute_process_launch(self) -> None:
+        self._compute_process_lock.release()
+
+    def _expected_compute_process(self, process: dict[str, str]) -> bool:
+        if self.expected_compute_pgid is None:
+            return False
+        try:
+            pid = int(process.get("pid", ""))
+            return pid > 0 and os.getpgid(pid) == self.expected_compute_pgid
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def _unexpected_compute_processes(self) -> list[dict[str, str]]:
+        with self._compute_process_lock:
+            return [
+                process for process in active_compute_processes(self.uuid)
+                if not self._expected_compute_process(process)
+            ]
 
     def run(self) -> None:
         consecutive_power_excess = 0
@@ -354,12 +386,7 @@ class Monitor(threading.Thread):
                         else:
                             consecutive_power_excess = 0
                         if self.enforce_exclusive:
-                            processes = active_compute_processes(self.uuid)
-                            allowed_pid = self.expected_compute_pid
-                            unexpected = [
-                                process for process in processes
-                                if allowed_pid is None or process.get("pid") != str(allowed_pid)
-                            ]
+                            unexpected = self._unexpected_compute_processes()
                             if unexpected:
                                 details = ", ".join(
                                     f"PID {process.get('pid', '?')} "
@@ -416,12 +443,24 @@ def wait_until_cool(
         if overall_deadline is not None and time.monotonic() >= overall_deadline:
             raise SafetyError("benchmark reached its overall safety timeout during cooldown")
         row = sensor_row(uuid)
-        temperature, _ = validate_live_sensors(row, uuid)
-        if temperature <= maximum:
+        temperature, power = validate_live_sensors(row, uuid)
+        utilization = parse_number(row["utilization.gpu"], "utilization.gpu")
+        if (temperature <= maximum and power <= MAX_IDLE_POWER_W
+                and utilization <= MAX_IDLE_UTILIZATION_PERCENT):
             return
         if time.monotonic() >= cooldown_deadline:
-            raise SafetyError(f"GPU did not cool below {maximum:g} C before timeout")
-        events.write("cooling", temperature_c=temperature, target_c=maximum)
+            raise SafetyError(
+                f"GPU did not cool below {maximum:g} C and return to idle before timeout"
+            )
+        events.write(
+            "cooling",
+            temperature_c=temperature,
+            target_c=maximum,
+            power_w=power,
+            target_power_w=MAX_IDLE_POWER_W,
+            utilization_percent=utilization,
+            target_utilization_percent=MAX_IDLE_UTILIZATION_PERCENT,
+        )
         wait_seconds = 5.0
         if overall_deadline is not None:
             wait_seconds = min(wait_seconds, max(0.0, overall_deadline - time.monotonic()))
@@ -524,6 +563,61 @@ def validate_workload_result(path: Path, expected_mode: str) -> dict[str, object
     return result
 
 
+def summarize_workload_sensors(telemetry_path: Path, result: dict[str, object],
+                               power_limit_w: float) -> dict[str, object]:
+    """Summarize the samples recorded alongside one workload result.
+
+    The raw CSV remains the source of truth. These derived values make each
+    result directly comparable across power limits without hiding the samples
+    used to calculate them.
+    """
+    if (isinstance(power_limit_w, bool) or not math.isfinite(power_limit_w)
+            or power_limit_w <= 0):
+        raise SafetyError("power limit must be a positive finite number")
+    try:
+        with telemetry_path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+    except OSError as exc:
+        raise SafetyError(f"workload telemetry cannot be read: {exc}") from exc
+    if not rows:
+        raise SafetyError("workload telemetry contains no samples")
+
+    powers = [parse_number(row["power.draw"], "power.draw") for row in rows]
+    temperatures = [parse_number(row["temperature.gpu"], "temperature.gpu") for row in rows]
+    utilizations = [parse_number(row["utilization.gpu"], "utilization.gpu") for row in rows]
+    average_power = sum(powers) / len(powers)
+    average_utilization = sum(utilizations) / len(utilizations)
+    tflops = float(result["tflops"])
+    return {
+        "sensor_samples": len(rows),
+        "average_power_w": average_power,
+        "peak_power_w": max(powers),
+        "average_temperature_c": sum(temperatures) / len(temperatures),
+        "peak_temperature_c": max(temperatures),
+        "average_gpu_utilization_percent": average_utilization,
+        "power_limit_w": power_limit_w,
+        "average_power_fraction_of_limit": average_power / power_limit_w,
+        # TFLOPS/W measures energy efficiency; TFLOPS per 100 W makes scaling
+        # between the selected limits easier to read.
+        "tflops_per_watt": tflops / average_power if average_power > 0 else None,
+        "tflops_per_100w_of_limit": tflops * 100.0 / power_limit_w,
+    }
+
+
+def write_workload_summary(point_dir: Path, result: dict[str, object],
+                           power_limit_w: float) -> dict[str, object]:
+    """Attach sensor-derived performance metrics to workload.json."""
+    summary = summarize_workload_sensors(point_dir / "telemetry.csv", result, power_limit_w)
+    enriched = {**result, **summary}
+    (point_dir / "workload.json").write_text(
+        json.dumps(enriched, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (point_dir / "sensor_summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return summary
+
+
 def verify_applied_limit(gpu: int, expected: float, expected_uuid: str) -> GPUInfo:
     current = query_gpu(gpu)
     if current.uuid != expected_uuid:
@@ -543,6 +637,7 @@ def run_workload_point(
     *,
     apply_power_limit: bool,
     workload_binary: Optional[Path] = None,
+    profile_binary: Optional[Path] = None,
     cancel_event: Optional[threading.Event] = None,
     overall_deadline: Optional[float] = None,
 ) -> None:
@@ -587,12 +682,27 @@ def run_workload_point(
                       args.sample_interval, args.max_temperature, limit,
                       enforce_exclusive=True)
     binary = workload_binary or Path(__file__).parent / "workloads" / "gemm_workload"
-    command = [
+    workload_command = [
         str(binary),
         "--mode", workload, "--gpu-index", "0", "--duration", str(args.duration),
         "--matrix-size", str(args.matrix_size), "--precision", args.precision,
         "--output", str(point_dir / "workload.json"),
     ]
+    if profile_binary is not None:
+        if not profile_binary.is_file() or not os.access(profile_binary, os.X_OK):
+            raise SafetyError("Nsight Compute CLI is not installed or executable")
+        command = [
+            # The benchmark launches two initialization kernels before its
+            # repeated GEMM. Skip those so the report describes the workload,
+            # then collect only one full replay instead of every iteration.
+            str(profile_binary), "--set", "full", "--launch-skip", "2",
+            "--launch-count", "1",
+            "--target-processes", "all",
+            "--export", str(point_dir / f"{workload}.ncu-rep"), "--force-overwrite",
+            *workload_command,
+        ]
+    else:
+        command = workload_command
     process: Optional[subprocess.Popen[str]] = None
     with (point_dir / "workload.stdout.log").open("w", encoding="utf-8") as stdout, \
          (point_dir / "workload.stderr.log").open("w", encoding="utf-8") as stderr:
@@ -623,6 +733,8 @@ def run_workload_point(
             if overall_deadline is not None and time.monotonic() >= overall_deadline:
                 raise SafetyError("benchmark reached its overall safety timeout before launch")
             old_mask = None
+            monitor.begin_compute_process_launch()
+            registration_open = True
             try:
                 if hasattr(signal, "pthread_sigmask"):
                     old_mask = signal.pthread_sigmask(
@@ -632,8 +744,11 @@ def run_workload_point(
                     command, stdout=stdout, stderr=stderr, text=True, start_new_session=True,
                     env=workload_environment(info.uuid),
                 )
-                monitor.set_expected_compute_pid(process.pid)
+                monitor.finish_compute_process_launch(process.pid)
+                registration_open = False
             finally:
+                if registration_open:
+                    monitor.cancel_compute_process_launch()
                 if old_mask is not None:
                     signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
             workload_deadline = time.monotonic() + args.duration + WORKLOAD_EXIT_GRACE_SECONDS
@@ -667,7 +782,16 @@ def run_workload_point(
         raise SafetyError(monitor.failure)
     if return_code != 0:
         raise SafetyError(f"{workload} workload failed with exit code {return_code}")
-    validate_workload_result(point_dir / "workload.json", workload)
+    result = validate_workload_result(point_dir / "workload.json", workload)
+    summary = write_workload_summary(point_dir, result, limit)
+    events.write(
+        "workload_metrics",
+        workload=workload,
+        average_power_w=summary["average_power_w"],
+        average_power_fraction_of_limit=summary["average_power_fraction_of_limit"],
+        tflops_per_watt=summary["tflops_per_watt"],
+        tflops_per_100w_of_limit=summary["tflops_per_100w_of_limit"],
+    )
     events.write("test_point_complete", watts=limit, workload=workload)
 
 
